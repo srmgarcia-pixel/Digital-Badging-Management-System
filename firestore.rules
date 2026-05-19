@@ -1,0 +1,221 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // 0. GLOBAL SAFETY NET & ADMIN BYPASS
+    match /{document=**} {
+      allow read, write: if isAdmin();
+    }
+
+    // ===============================================================
+    // PILLAR 3: PRIMITIVES & ID GUARDS
+    // ===============================================================
+    function isSignedIn() { return request.auth != null; }
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isVerified() { 
+      return isSignedIn() && (
+        request.auth.token.get('email_verified', false) == true || 
+        isAdmin()
+      ); 
+    }
+    function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
+
+    function isAdmin() { 
+      let email = request.auth.token.get('email', '');
+      return isSignedIn() && (
+        email == "srmgarcia@tesda.gov.ph" || 
+        email == "admin@tesda.gov.ph"
+      ); 
+    }
+
+    // Role-based lookup (Pillar 1/4)
+    function getRole() {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return isAdmin() ? 'Admin' : (exists(userPath) ? get(userPath).data.get('role', 'none') : 'none');
+    }
+    
+    function hasRole(role) {
+      return isAdmin() || (isVerified() && getRole() == role);
+    }
+
+    function isCentralAdmin() {
+      return isAdmin() || (isVerified() && getRole() in ['qso_admin', 'co_admin', 'icto_admin', 'Admin']);
+    }
+
+    function getDistrictId() {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return exists(userPath) ? get(userPath).data.get('assignedDistrictId', 'none') : 'none';
+    }
+
+    function getOrganizationId() {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return exists(userPath) ? get(userPath).data.get('organizationId', 'none') : 'none';
+    }
+
+    // ===============================================================
+    // PILLAR 2: VALIDATION BLUEPRINTS
+    // ===============================================================
+    
+    function isValidUser(data) {
+      return data.keys().hasAll(['name', 'email', 'role']) &&
+             data.name is string && data.name.size() <= 128 &&
+             data.role in ['Learner', 'Admin', 'TrainingCenter', 'AssessmentCenter', 'DistrictOffice', 'Employer', 'qso_admin', 'co_admin', 'icto_admin'];
+    }
+
+    function isValidBadgeTemplate(data) {
+      // Support both legacy (programName) and current (badgeName) fields
+      return (data.keys().hasAny(['badgeName', 'programName'])) &&
+             data.keys().hasAll(['badgeType', 'status']) &&
+             data.badgeType in ['Proficient', 'Expert', 'Skilled', 'Master'] &&
+             data.status in ['Active', 'Draft', 'Archived', 'Approved'];
+    }
+
+    function isValidLearner(data) {
+      return data.keys().hasAll(['firstName', 'lastName', 'email', 'status']) &&
+             data.firstName is string && data.firstName.size() <= 64 &&
+             data.lastName is string && data.lastName.size() <= 64 &&
+             data.status in ['Enrolled', 'Completed', 'Dropped'];
+    }
+
+    function isValidBadgeRequest(data) {
+      return data.keys().hasAll(['learnerId', 'assessmentRecordId', 'badgeType', 'status', 'sourceAssessmentCenterId', 'districtOfficeId']) &&
+             isValidId(data.learnerId) &&
+             isValidId(data.assessmentRecordId) &&
+             data.status in ['Pending Approval', 'Approved', 'Rejected'];
+    }
+
+    // ===============================================================
+    // COLLECTION RULES
+    // ===============================================================
+
+    // Path Hardening applied to all document matches
+    // Allow test connection
+    match /test/connection {
+      allow read: if true;
+    }
+
+    match /users/{userId} {
+      allow get: if isVerified() && (request.auth.uid == userId || isAdmin() || hasRole('DistrictOffice'));
+      allow list: if isVerified() && (
+        isAdmin() || 
+        (resource.data.get('uid', '') == request.auth.uid) || 
+        (resource.data.email == request.auth.token.get('email', ''))
+      );
+
+      allow create: if isVerified() && (
+        isAdmin() || 
+        (isValidId(userId) && userId == request.auth.uid && isValidUser(incoming()))
+      );
+      
+      // Pillar 4: Tiered Identity (Users can't change their own roles)
+      allow update: if isVerified() && (
+        isAdmin() || (
+          request.auth.uid == userId && 
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'lastLogin', 'office'])
+        )
+      );
+      
+      allow delete: if isAdmin();
+    }
+
+    match /badgeTemplates/{templateId} {
+      allow get: if isVerified();
+      allow list: if isVerified();
+      allow write: if isVerified() && isCentralAdmin() && isValidBadgeTemplate(incoming());
+    }
+
+    match /learners/{learnerId} {
+      allow get: if isVerified();
+      allow list: if isVerified() && (
+        isCentralAdmin() || 
+        hasRole('TrainingCenter') || 
+        hasRole('AssessmentCenter') || 
+        hasRole('DistrictOffice')
+      );
+      allow create: if isVerified() && isValidId(learnerId) && (isCentralAdmin() || hasRole('TrainingCenter') || hasRole('AssessmentCenter')) && isValidLearner(incoming());
+      allow update: if isVerified() && (isCentralAdmin() || hasRole('TrainingCenter') || hasRole('AssessmentCenter'));
+    }
+
+    match /badgeRequests/{requestId} {
+      allow get: if isVerified() && (
+        isCentralAdmin() || 
+        hasRole('DistrictOffice') || 
+        resource.data.sourceAssessmentCenterId == request.auth.uid ||
+        resource.data.learnerId == request.auth.uid
+      );
+      
+      allow list: if isVerified() && (
+        isCentralAdmin() || 
+        resource.data.districtOfficeId == getDistrictId() ||
+        resource.data.sourceAssessmentCenterId == request.auth.uid ||
+        resource.data.learnerId == request.auth.uid
+      );
+      
+      allow create: if isVerified() && isValidId(requestId) && 
+                      (hasRole('AssessmentCenter') || hasRole('TrainingCenter') || isCentralAdmin()) && 
+                      isValidBadgeRequest(incoming());
+      
+      // Pillar 4: Action-Based Updates
+      allow update: if isVerified() && (
+        isCentralAdmin() || (
+          hasRole('DistrictOffice') && 
+          incoming().districtOfficeId == getDistrictId() &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'rejectionRemarks', 'approvedBy', 'approvedAt'])
+        )
+      );
+    }
+
+    match /organizations/{orgId} {
+      allow get: if isVerified();
+      allow list: if isVerified();
+      allow write: if isAdmin();
+    }
+
+    match /badges/{badgeId} {
+      allow get: if true;
+      allow list: if true;
+      allow write: if isCentralAdmin();
+    }
+
+    match /assessmentRecords/{recordId} {
+      allow get: if isVerified() && (
+        isCentralAdmin() || 
+        hasRole('AssessmentCenter') || 
+        hasRole('DistrictOffice') ||
+        resource.data.learnerId == request.auth.uid
+      );
+      allow list: if isVerified() && (
+        isCentralAdmin() || 
+        resource.data.assessmentCenterId == getOrganizationId() ||
+        resource.data.districtOfficeId == getDistrictId() ||
+        resource.data.learnerId == request.auth.uid
+      );
+      allow create: if isVerified() && (hasRole('AssessmentCenter') || isCentralAdmin()) && isValidId(recordId);
+      allow update: if isVerified() && (isCentralAdmin() || hasRole('AssessmentCenter'));
+      allow delete: if isAdmin();
+    }
+
+    match /issuedBadges/{badgeId} {
+      allow get: if true; // Publicly verifiable by ID
+      allow list: if isVerified(); // Only registered users can search/list
+      allow create: if isVerified() && (isCentralAdmin() || hasRole('TrainingCenter') || hasRole('AssessmentCenter'));
+      allow update: if isVerified() && (
+        isCentralAdmin() || (
+          hasRole('DistrictOffice') && 
+          resource.data.districtOfficeId == getDistrictId() &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'publishedToLearner', 'approvedBy', 'approvedAt', 'expiryDate', 'rejectionComment'])
+        )
+      );
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if isVerified() && (isCentralAdmin() || resource.data.get('userId', '') == request.auth.uid);
+      allow list: if isVerified() && (isCentralAdmin() || resource.data.get('userId', '') == request.auth.uid);
+      allow create: if isVerified() && (
+        isCentralAdmin() || 
+        (incoming().get('userId', '') == request.auth.uid)
+      );
+    }
+  }
+}
